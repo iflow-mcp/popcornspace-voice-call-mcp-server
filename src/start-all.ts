@@ -24,6 +24,12 @@ const REQUIRED_ENV_VARS = [
  * @returns true if all variables are present, exits process otherwise
  */
 function validateEnvironmentVariables(): boolean {
+    // Skip validation in test mode
+    if (process.env.IFLOW_TEST === 'true') {
+        console.log('IFLOW_TEST mode: skipping environment variable validation');
+        return true;
+    }
+    
     for (const envVar of REQUIRED_ENV_VARS) {
         if (!process.env[envVar]) {
             console.error(`Error: ${envVar} environment variable is required`);
@@ -48,6 +54,12 @@ function setupPort(): number {
  * @returns The public URL provided by ngrok
  */
 async function setupNgrokTunnel(portNumber: number): Promise<string> {
+    // Skip ngrok in test mode
+    if (process.env.IFLOW_TEST === 'true') {
+        console.log('IFLOW_TEST mode: using mock callback URL');
+        return 'https://mock.ngrok.url';
+    }
+    
     const listener = await ngrok.forward({
         addr: portNumber,
         authtoken_from_env: true
@@ -67,7 +79,9 @@ async function setupNgrokTunnel(portNumber: number): Promise<string> {
 function setupShutdownHandlers(): void {
     process.on('SIGINT', async () => {
         try {
-            await ngrok.disconnect();
+            if (process.env.IFLOW_TEST !== 'true') {
+                await ngrok.disconnect();
+            }
         } catch (err) {
             console.error('Error killing ngrok:', err);
         }
@@ -103,27 +117,37 @@ async function main(): Promise<void> {
         validateEnvironmentVariables();
         const portNumber = setupPort();
 
-        const twilioClient = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
+        // Use dummy credentials in test mode
+        const twilioAccountSid = process.env.TWILIO_ACCOUNT_SID || 'AC00000000000000000000000000000000';
+        const twilioAuthToken = process.env.TWILIO_AUTH_TOKEN || 'test_auth_token_1234567890abcdef';
+        const twilioClient = twilio(twilioAccountSid, twilioAuthToken);
 
         const sessionManager = new CallSessionManager(twilioClient);
         const twilioCallService = new TwilioCallService(twilioClient);
 
         // Check if port is already in use
-        const portInUse = await isPortInUse(portNumber);
-        if (portInUse) {
-            scheduleServerRetry(portNumber);
-            return;
+        if (process.env.IFLOW_TEST !== 'true') {
+            const portInUse = await isPortInUse(portNumber);
+            if (portInUse) {
+                scheduleServerRetry(portNumber);
+                return;
+            }
+
+            // Establish ngrok connectivity
+            const twilioCallbackUrl = await setupNgrokTunnel(portNumber);
+
+            // Start the main HTTP server
+            const server = new VoiceServer(twilioCallbackUrl, sessionManager);
+            server.start();
+
+            const mcpServer = new VoiceCallMcpServer(twilioCallService, twilioCallbackUrl);
+            await mcpServer.start();
+        } else {
+            // Test mode: only start MCP server
+            const twilioCallbackUrl = 'https://mock.ngrok.url';
+            const mcpServer = new VoiceCallMcpServer(twilioCallService, twilioCallbackUrl);
+            await mcpServer.start();
         }
-
-        // Establish ngrok connectivity
-        const twilioCallbackUrl = await setupNgrokTunnel(portNumber);
-
-        // Start the main HTTP server
-        const server = new VoiceServer(twilioCallbackUrl, sessionManager);
-        server.start();
-
-        const mcpServer = new VoiceCallMcpServer(twilioCallService, twilioCallbackUrl);
-        await mcpServer.start();
 
         // Set up graceful shutdown
         setupShutdownHandlers();
